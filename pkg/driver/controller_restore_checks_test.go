@@ -23,7 +23,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -31,8 +30,6 @@ import (
 	"github.com/cloudstack/cloudstack-csi-driver/pkg/cloud/fake"
 	"github.com/cloudstack/cloudstack-csi-driver/pkg/util"
 )
-
-const restoreTestSourceVolume = "ace9f28b-3081-40c1-8353-4cc3e3014072"
 
 // restoreCheckConnector wraps the fake connector: it reports a snapshot size
 // and counts restores.
@@ -58,33 +55,6 @@ func (c *restoreCheckConnector) CreateVolumeFromSnapshot(ctx context.Context, zo
 	c.restores++
 
 	return c.Interface.CreateVolumeFromSnapshot(ctx, zoneID, name, projectID, snapshotID, sizeInGB)
-}
-
-func restoreRequest(t *testing.T, cs csi.ControllerServer, name string, sizeGB int64) *csi.CreateVolumeRequest {
-	t.Helper()
-
-	snap, err := cs.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
-		Name:           "snap-for-" + name,
-		SourceVolumeId: restoreTestSourceVolume,
-	})
-	if err != nil {
-		t.Fatalf("CreateSnapshot failed: %v", err)
-	}
-
-	return &csi.CreateVolumeRequest{
-		Name:          name,
-		CapacityRange: &csi.CapacityRange{RequiredBytes: util.GigaBytesToBytes(sizeGB)},
-		VolumeCapabilities: []*csi.VolumeCapability{{
-			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
-			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
-		}},
-		Parameters: map[string]string{DiskOfferingKey: "storageclass-offering"},
-		VolumeContentSource: &csi.VolumeContentSource{
-			Type: &csi.VolumeContentSource_Snapshot{
-				Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snap.GetSnapshot().GetSnapshotId()},
-			},
-		},
-	}
 }
 
 func TestCreateVolumeFromSnapshotLargerThanLimitFailsBeforeRestoring(t *testing.T) {
