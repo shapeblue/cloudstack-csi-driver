@@ -284,6 +284,13 @@ func (cs *controllerServer) createVolumeFromSnapshot(ctx context.Context, req *c
 		sizeInGB = snapshotSizeGiB
 	}
 
+	// The volume can't be smaller than the snapshot, so the snapshot size may
+	// push it above the requested limit, which determineSize checked earlier.
+	if limit := req.GetCapacityRange().GetLimitBytes(); limit > 0 && util.GigaBytesToBytes(sizeInGB) > limit {
+		return nil, status.Errorf(codes.OutOfRange, "Snapshot %s needs a volume of %d GB, above the requested limit of %d bytes",
+			snapshotID, sizeInGB, limit)
+	}
+
 	volFromSnapshot, err := cs.connector.CreateVolumeFromSnapshot(ctx, snapshot.ZoneID, name, snapshot.ProjectID, snapshotID, sizeInGB)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "Cannot create volume from snapshot %s: %v", snapshotID, err.Error())
