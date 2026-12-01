@@ -19,7 +19,14 @@
 
 package driver
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+
+	"github.com/cloudstack/cloudstack-csi-driver/pkg/cloud"
+)
 
 func TestIsSnapshotReady(t *testing.T) {
 	cases := map[string]bool{
@@ -28,12 +35,41 @@ func TestIsSnapshotReady(t *testing.T) {
 		"CreatedOnPrimary": false,
 		"BackingUp":        false,
 		"Copying":          false,
+		"Error":            false,
+		"Destroying":       false,
+		"Destroyed":        false,
 		"BackedUp":         true,
 		"":                 true,
 	}
 	for state, want := range cases {
 		if got := isSnapshotReady(state); got != want {
 			t.Errorf("isSnapshotReady(%q) = %v, want %v", state, got, want)
+		}
+	}
+}
+
+// listStateConnector returns one snapshot in a given CloudStack state.
+type listStateConnector struct {
+	cloud.Interface
+
+	state string
+}
+
+func (c *listStateConnector) ListSnapshots(context.Context, string, string) ([]*cloud.Snapshot, error) {
+	return []*cloud.Snapshot{{
+		ID: "snap-1", VolumeID: "vol-1", Size: 1 << 30, State: c.state, CreatedAt: "2025-07-07T16:13:06-0700",
+	}}, nil
+}
+
+func TestListSnapshotsReportsFailedSnapshotsNotReady(t *testing.T) {
+	for _, state := range []string{"Error", "Destroyed"} {
+		cs := NewControllerServer(&listStateConnector{state: state})
+		resp, err := cs.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{SnapshotId: "snap-1"})
+		if err != nil {
+			t.Fatalf("ListSnapshots failed: %v", err)
+		}
+		if got := resp.GetEntries()[0].GetSnapshot().GetReadyToUse(); got {
+			t.Errorf("snapshot in state %s reported ReadyToUse=true", state)
 		}
 	}
 }

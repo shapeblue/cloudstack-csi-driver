@@ -249,11 +249,14 @@ func checkVolumeSuitable(vol *cloud.Volume,
 
 // isSnapshotReady reports whether a CloudStack snapshot can be used to restore a
 // volume. Snapshots still being created or backed up are not ready; the
-// snapshotter then calls CreateSnapshot again until they are. An empty state
-// (not reported) is treated as ready to keep the previous behavior.
+// snapshotter then calls CreateSnapshot again until they are. Failed and
+// destroyed snapshots can never be restored, so they are not ready either
+// (ListSnapshots reports them for pre-provisioned VolumeSnapshotContents).
+// An empty state (not reported) is treated as ready to keep the previous behavior.
 func isSnapshotReady(state string) bool {
 	switch state {
-	case "Allocated", "Creating", "CreatedOnPrimary", "BackingUp", "Copying":
+	case "Allocated", "Creating", "CreatedOnPrimary", "BackingUp", "Copying",
+		"Error", "Destroying", "Destroyed":
 		return false
 	default:
 		return true
