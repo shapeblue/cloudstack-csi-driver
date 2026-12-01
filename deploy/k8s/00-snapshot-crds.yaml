@@ -1,4 +1,4 @@
-## CRD from https://github.com/kubernetes-csi/external-snapshotter/blob/v8.6.0/client/config/crd/snapshot.storage.k8s.io_volumesnapshotclasses.yaml
+## CRD from https://github.com/kubernetes-csi/external-snapshotter/blob/v8.7.1/client/config/crd/snapshot.storage.k8s.io_volumesnapshotclasses.yaml
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -142,7 +142,7 @@ status:
     plural: ""
   conditions: []
   storedVersions: []
-## CRD from https://github.com/kubernetes-csi/external-snapshotter/blob/v8.6.0/client/config/crd/snapshot.storage.k8s.io_volumesnapshotcontents.yaml
+## CRD from https://github.com/kubernetes-csi/external-snapshotter/blob/v8.7.1/client/config/crd/snapshot.storage.k8s.io_volumesnapshotcontents.yaml
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -600,7 +600,7 @@ status:
     plural: ""
   conditions: []
   storedVersions: []
-## CRD from https://github.com/kubernetes-csi/external-snapshotter/blob/v8.6.0/client/config/crd/snapshot.storage.k8s.io_volumesnapshots.yaml
+## CRD from https://github.com/kubernetes-csi/external-snapshotter/blob/v8.7.1/client/config/crd/snapshot.storage.k8s.io_volumesnapshots.yaml
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
