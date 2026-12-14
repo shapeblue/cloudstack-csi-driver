@@ -189,6 +189,7 @@ func (f *fakeConnector) CreateSnapshot(_ context.Context, volumeID, name string)
 	newSnap := &cloud.Snapshot{
 		ID:        id,
 		Name:      name,
+		Size:      f.volumesByID[volumeID].Size, // virtualsize, as CloudStack reports it
 		DomainID:  "fake-domain",
 		ZoneID:    zoneID,
 		VolumeID:  volumeID,

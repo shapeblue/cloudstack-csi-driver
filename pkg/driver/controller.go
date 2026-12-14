@@ -500,20 +500,17 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 
 	ts := timestamppb.New(t)
 
-	// Report the restore size so Kubernetes can show and enforce it.
-	// Fall back to the source volume size if CloudStack returns no virtualsize.
-	sizeBytes := snapshot.Size
-	if sizeBytes == 0 {
-		sizeBytes = volume.Size
-	}
-
 	resp := &csi.CreateSnapshotResponse{
 		Snapshot: &csi.Snapshot{
 			SnapshotId:     snapshot.ID,
 			SourceVolumeId: volume.ID,
-			SizeBytes:      sizeBytes,
-			CreationTime:   ts,
-			ReadyToUse:     isSnapshotReady(snapshot.State),
+			// CloudStack's virtualsize (0, i.e. unknown, if it reports none).
+			// CloudStack 4.22 fills it from the source volume's current size,
+			// so after the volume grows it is larger than the snapshot; the
+			// size when the snapshot was taken is not in the API.
+			SizeBytes:    snapshot.Size,
+			CreationTime: ts,
+			ReadyToUse:   isSnapshotReady(snapshot.State),
 		},
 	}
 
@@ -555,7 +552,7 @@ func (cs *controllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnap
 			Snapshot: &csi.Snapshot{
 				SnapshotId:     snap.ID,
 				SourceVolumeId: snap.VolumeID,
-				SizeBytes:      snap.Size,
+				SizeBytes:      snap.Size, // CloudStack's virtualsize, see CreateSnapshot
 				CreationTime:   ts,
 				ReadyToUse:     isSnapshotReady(snap.State),
 			},
