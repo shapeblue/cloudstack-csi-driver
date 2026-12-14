@@ -21,7 +21,6 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -71,7 +70,7 @@ func NewControllerServer(connector cloud.Interface) csi.ControllerServer {
 
 func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	logger := klog.FromContext(ctx)
-	logger.V(6).Info("CreateVolume: called", "args", *req)
+	logger.V(6).Info("CreateVolume: called", "args", protosanitizer.StripSecrets(*req))
 
 	// Check arguments.
 
@@ -195,16 +194,6 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	return resp, nil
 }
 
-func printVolumeAsJSON(vol *csi.CreateVolumeRequest) {
-	b, err := json.MarshalIndent(vol, "", "  ")
-	if err != nil {
-		klog.Errorf("Failed to marshal CreateVolumeRequest to JSON: %v", err)
-
-		return
-	}
-	klog.V(5).Infof("CreateVolumeRequest as JSON:\n%s", string(b))
-}
-
 // existingVolumeResponse returns an existing volume with the requested name if
 // it suits the request.
 func existingVolumeResponse(req *csi.CreateVolumeRequest, vol *cloud.Volume, diskOfferingID string) (*csi.CreateVolumeResponse, error) {
@@ -283,7 +272,7 @@ func isSnapshotReady(state string) bool {
 func (cs *controllerServer) createVolumeFromSnapshot(ctx context.Context, req *csi.CreateVolumeRequest, name, snapshotID string, sizeInGB int64) (*csi.CreateVolumeResponse, error) {
 	logger := klog.FromContext(ctx)
 	logger.Info("Creating volume from snapshot", "snapshotID", snapshotID)
-	printVolumeAsJSON(req)
+	logger.V(5).Info("CreateVolume from snapshot", "request", protosanitizer.StripSecrets(req))
 
 	snapshot, err := cs.connector.GetSnapshotByID(ctx, snapshotID)
 	if errors.Is(err, cloud.ErrNotFound) {
@@ -305,6 +294,14 @@ func (cs *controllerServer) createVolumeFromSnapshot(ctx context.Context, req *c
 	if limit := req.GetCapacityRange().GetLimitBytes(); limit > 0 && util.GigaBytesToBytes(sizeInGB) > limit {
 		return nil, status.Errorf(codes.OutOfRange, "Snapshot %s needs a volume of %d GB, above the requested limit of %d bytes",
 			snapshotID, sizeInGB, limit)
+	}
+
+	// CloudStack restores a snapshot only in the snapshot's zone. Check that
+	// zone against the topology request before creating anything, as a retry
+	// of this request would (adoptRestoredVolume). ResourceExhausted lets the
+	// provisioner pick another node when the volume binds on first use.
+	if !zoneAllowed(req.GetAccessibilityRequirements(), snapshot.ZoneID) {
+		return nil, status.Errorf(codes.ResourceExhausted, "Snapshot %s is in zone %s, which the requested topology does not allow", snapshotID, snapshot.ZoneID)
 	}
 
 	// A restore larger than the snapshot needs a resize afterwards. Check the
@@ -329,7 +326,8 @@ func (cs *controllerServer) createVolumeFromSnapshot(ctx context.Context, req *c
 	}
 
 	// CloudStack creates the volume at the snapshot's size and ignores a larger
-	// requested size, so grow it here to satisfy the PVC request.
+	// requested size, so grow it here to satisfy the PVC request. If that
+	// fails, the volume is kept: the retry adopts it and only resizes.
 	if growErr := cs.growVolumeFromSnapshot(ctx, volFromSnapshot, snapshotID, sizeInGB); growErr != nil {
 		return nil, growErr
 	}
@@ -389,7 +387,8 @@ func (cs *controllerServer) adoptRestoredVolume(ctx context.Context, req *csi.Cr
 		}
 	}
 
-	// An earlier attempt may have stopped before the volume was resized.
+	// An earlier attempt may have stopped before the volume was resized. The
+	// volume is kept if the resize fails: the next retry resizes it again.
 	if growErr := cs.growVolumeFromSnapshot(ctx, vol, snapshotID, sizeInGB); growErr != nil {
 		return nil, growErr
 	}
@@ -454,8 +453,9 @@ func restoredVolumeResponse(req *csi.CreateVolumeRequest, vol *cloud.Volume) *cs
 }
 
 // growVolumeFromSnapshot resizes a volume created from a snapshot when it is
-// smaller than the requested size. On failure the undersized volume is deleted
-// so the next CreateVolume retry starts clean.
+// smaller than the requested size. A failed resize returns Unavailable: the
+// restored volume exists, so the provisioner must keep retrying (and clean up
+// if the claim is deleted) rather than give up and leave the volume behind.
 func (cs *controllerServer) growVolumeFromSnapshot(ctx context.Context, vol *cloud.Volume, snapshotID string, sizeInGB int64) error {
 	logger := klog.FromContext(ctx)
 
@@ -468,11 +468,7 @@ func (cs *controllerServer) growVolumeFromSnapshot(ctx context.Context, vol *clo
 		"volumeID", vol.ID, "currentBytes", vol.Size, "requestedGB", sizeInGB)
 
 	if expandErr := cs.connector.ExpandVolume(ctx, vol.ID, sizeInGB); expandErr != nil {
-		if delErr := cs.connector.DeleteVolume(ctx, vol.ID); delErr != nil {
-			logger.Error(delErr, "Failed to delete undersized volume after resize failure", "volumeID", vol.ID)
-		}
-
-		return status.Errorf(codes.Internal, "Cannot resize volume %s created from snapshot %s to %d GB: %v",
+		return status.Errorf(codes.Unavailable, "Cannot resize volume %s created from snapshot %s to %d GB: %v",
 			vol.ID, snapshotID, sizeInGB, expandErr)
 	}
 	vol.Size = requiredBytes

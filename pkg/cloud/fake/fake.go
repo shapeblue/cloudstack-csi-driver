@@ -103,7 +103,8 @@ func (f *fakeConnector) GetVolumeByName(_ context.Context, name string) (*cloud.
 		return nil, errors.New("invalid volume name: empty string")
 	}
 	vol, ok := f.volumesByName[name]
-	if ok {
+	// Like the real client, ignore destroyed volumes.
+	if ok && vol.State != "Destroy" && vol.State != "Expunging" && vol.State != "Expunged" {
 		return &vol, nil
 	}
 

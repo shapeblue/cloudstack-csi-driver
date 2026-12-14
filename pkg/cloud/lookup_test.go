@@ -96,6 +96,43 @@ func TestGetSnapshotByNameFailedAndDeletedSnapshots(t *testing.T) {
 	}
 }
 
+func vol(id, name, state string) map[string]any {
+	return map[string]any{"id": id, "name": name, "state": state}
+}
+
+// A restore that fails inside CloudStack leaves its volume in Destroy state
+// under the requested name, and each failed retry adds another one (seen on
+// CloudStack 4.22). The next retry must not adopt or trip over them.
+func TestGetVolumeByNameIgnoresDestroyedVolumes(t *testing.T) {
+	cases := []struct {
+		name    string
+		items   []map[string]any
+		wantID  string
+		wantErr error
+	}{
+		{"one destroyed volume", []map[string]any{vol("v-d1", "pvc-1", "Destroy")}, "", ErrNotFound},
+		{"two destroyed volumes", []map[string]any{vol("v-d1", "pvc-1", "Destroy"), vol("v-d2", "pvc-1", "Expunging")}, "", ErrNotFound},
+		{"destroyed volumes and a live one", []map[string]any{vol("v-d1", "pvc-1", "Destroy"), vol("v-ok", "pvc-1", "Ready"), vol("v-d2", "pvc-1", "Destroy")}, "v-ok", nil},
+		{"restore still running", []map[string]any{vol("v-c", "pvc-1", "Creating")}, "v-c", nil},
+		{"other names are not matches", []map[string]any{vol("v-o", "pvc-10", "Ready")}, "", ErrNotFound},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := fakeAPI(t, "listVolumes", "volume", c.items).GetVolumeByName(context.Background(), "pvc-1")
+			if c.wantErr != nil {
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("err = %v, want %v", err, c.wantErr)
+				}
+
+				return
+			}
+			if err != nil || got.ID != c.wantID {
+				t.Fatalf("got %+v, %v; want %s", got, err, c.wantID)
+			}
+		})
+	}
+}
+
 // After a failed snapshot job, the Error snapshots of the volume with that name
 // are deleted; nothing else is.
 func TestDeleteFailedSnapshotsOnlyDeletesErrorSnapshotsOfThisVolume(t *testing.T) {

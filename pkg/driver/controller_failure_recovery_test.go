@@ -61,6 +61,47 @@ func TestCreateSnapshotDoesNotReplaceAFailedSnapshot(t *testing.T) {
 	}
 }
 
+// otherZoneSnapshotConnector reports every snapshot in another zone.
+type otherZoneSnapshotConnector struct {
+	*restoreCheckConnector
+}
+
+func (c *otherZoneSnapshotConnector) GetSnapshotByID(ctx context.Context, id string) (*cloud.Snapshot, error) {
+	snap, err := c.restoreCheckConnector.GetSnapshotByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	other := *snap
+	other.ZoneID = "snapshot-zone"
+
+	return &other, nil
+}
+
+// The first attempt must apply the same zone check as a retry: no volume is
+// created in a zone the topology request does not allow.
+func TestCreateVolumeFromSnapshotInOtherZoneFailsBeforeRestoring(t *testing.T) {
+	inner := &restoreCheckConnector{Interface: fake.New()}
+	cs := NewControllerServer(&otherZoneSnapshotConnector{inner})
+	req := restoreRequest(t, cs, "pvc-other-zone", 1)
+	req.AccessibilityRequirements = &csi.TopologyRequirement{
+		Requisite: []*csi.Topology{Topology{ZoneID: "node-zone"}.ToCSI()},
+	}
+
+	_, err := cs.CreateVolume(context.Background(), req)
+	if got := status.Code(err); got != codes.ResourceExhausted {
+		t.Errorf("CreateVolume code = %v, want ResourceExhausted (err: %v)", got, err)
+	}
+	if inner.restores != 0 {
+		t.Errorf("snapshot restored %d times; want 0", inner.restores)
+	}
+
+	// One of several requisite zones is enough.
+	req.AccessibilityRequirements.Requisite = append(req.AccessibilityRequirements.Requisite, Topology{ZoneID: "snapshot-zone"}.ToCSI())
+	if _, err := cs.CreateVolume(context.Background(), req); err != nil {
+		t.Errorf("CreateVolume with the snapshot's zone among the requisite zones: %v", err)
+	}
+}
+
 // failTagConnector cannot tag volumes (for example no createTags permission).
 type failTagConnector struct {
 	*restoreCheckConnector
@@ -84,6 +125,45 @@ func TestCreateVolumeFromSnapshotSucceedsWhenTaggingFails(t *testing.T) {
 	}
 	if inner.restores != 1 {
 		t.Errorf("snapshot restored %d times; want 1", inner.restores)
+	}
+}
+
+// snapshotSizedRestoreConnector restores at the snapshot's size (1 GB here) and
+// ignores the requested size, as CloudStack does.
+type snapshotSizedRestoreConnector struct {
+	*restoreCheckConnector
+}
+
+func (c *snapshotSizedRestoreConnector) CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, projectID, snapshotID string, _ int64) (*cloud.Volume, error) {
+	return c.restoreCheckConnector.CreateVolumeFromSnapshot(ctx, zoneID, name, projectID, snapshotID, 1)
+}
+
+// When growing a fresh restore fails, the restore is kept and the error is
+// retryable: the provisioner keeps going (and cleans up if the claim is
+// deleted), and the retry only resizes instead of copying the snapshot again.
+func TestCreateVolumeFromSnapshotKeepsRestoreWhenResizeFails(t *testing.T) {
+	conn := &restoreCheckConnector{Interface: fake.New(), failResize: true}
+	cs := NewControllerServer(&snapshotSizedRestoreConnector{conn})
+	req := restoreRequest(t, cs, "pvc-grow-fails", 2)
+
+	_, err := cs.CreateVolume(context.Background(), req)
+	if got := status.Code(err); got != codes.Unavailable {
+		t.Fatalf("CreateVolume code = %v, want Unavailable (err: %v)", got, err)
+	}
+	if _, err := conn.GetVolumeByName(context.Background(), req.GetName()); err != nil {
+		t.Fatalf("restored volume was deleted after the failed resize: %v", err)
+	}
+
+	conn.failResize = false
+	resp, err := cs.CreateVolume(context.Background(), req)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got, want := resp.GetVolume().GetCapacityBytes(), util.GigaBytesToBytes(2); got != want {
+		t.Errorf("capacity = %d, want %d", got, want)
+	}
+	if conn.restores != 1 {
+		t.Errorf("snapshot restored %d times; want 1", conn.restores)
 	}
 }
 

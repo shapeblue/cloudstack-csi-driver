@@ -157,6 +157,37 @@ func TestCreateVolumeRetryInOtherZoneIsNotResized(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeRetryKeepsVolumeWhenResizeFails(t *testing.T) {
+	conn := &restoreCheckConnector{Interface: fake.New()}
+	cs := NewControllerServer(conn)
+	req := restoreRequest(t, cs, "pvc-keep", 1)
+	if _, err := cs.CreateVolume(context.Background(), req); err != nil {
+		t.Fatalf("first CreateVolume failed: %v", err)
+	}
+
+	conn.failResize = true
+	req.CapacityRange = &csi.CapacityRange{RequiredBytes: util.GigaBytesToBytes(2)}
+	if _, err := cs.CreateVolume(context.Background(), req); err == nil {
+		t.Fatal("CreateVolume succeeded although the resize failed")
+	}
+	if _, err := conn.GetVolumeByName(context.Background(), req.GetName()); err != nil {
+		t.Fatalf("adopted volume was deleted after a failed resize: %v", err)
+	}
+
+	// Once resizing works again, the retry reuses and grows the same volume.
+	conn.failResize = false
+	resp, err := cs.CreateVolume(context.Background(), req)
+	if err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	if got, want := resp.GetVolume().GetCapacityBytes(), util.GigaBytesToBytes(2); got != want {
+		t.Errorf("capacity = %d, want %d", got, want)
+	}
+	if conn.restores != 1 {
+		t.Errorf("snapshot restored %d times; want 1", conn.restores)
+	}
+}
+
 // maxCheckConnector adds a maximum custom disk size to restoreCheckConnector.
 type maxCheckConnector struct {
 	*restoreCheckConnector

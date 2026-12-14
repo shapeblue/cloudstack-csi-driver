@@ -21,6 +21,7 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -76,22 +77,55 @@ func (c *client) GetVolumeByID(ctx context.Context, volumeID string) (*Volume, e
 	return mapVolume(volume), nil
 }
 
+// GetVolumeByName returns the usable volume with this name. CloudStack keeps a
+// volume whose creation failed (for example a restore from a snapshot) in
+// Destroy state under the same name until it is expunged, and every failed
+// retry adds another one, so destroyed volumes are ignored.
 func (c *client) GetVolumeByName(ctx context.Context, name string) (*Volume, error) {
 	logger := klog.FromContext(ctx)
-	logger.V(2).Info("CloudStack API call", "command", "GetVolumeByName", "params", map[string]string{
+	logger.V(2).Info("CloudStack API call", "command", "ListVolumes", "params", map[string]string{
 		"name": name,
 	})
-
-	volume, count, err := c.Volume.GetVolumeByName(name)
+	if name == "" {
+		return nil, errors.New("invalid volume name: empty string")
+	}
+	p := c.Volume.NewListVolumesParams()
+	p.SetName(name)
+	if c.projectID != "" {
+		p.SetProjectid(c.projectID)
+	}
+	l, err := c.Volume.ListVolumes(p)
 	if err != nil {
-		if count == 0 {
-			return nil, ErrNotFound
-		}
-
 		return nil, err
 	}
 
-	return mapVolume(volume), nil
+	var found *cloudstack.Volume
+	for _, vol := range l.Volumes {
+		// The name filter of listVolumes is not guaranteed to be exact.
+		if vol.Name != name || isDestroyedVolumeState(vol.State) {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("more than one volume named %q: %s and %s", name, found.Id, vol.Id)
+		}
+		found = vol
+	}
+	if found == nil {
+		return nil, ErrNotFound
+	}
+
+	return mapVolume(found), nil
+}
+
+// isDestroyedVolumeState reports whether a volume in this state is deleted or
+// being deleted.
+func isDestroyedVolumeState(state string) bool {
+	switch state {
+	case "Destroy", "Expunging", "Expunged":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *client) CreateVolume(ctx context.Context, diskOfferingID, zoneID, name string, sizeInGB int64) (string, error) {
