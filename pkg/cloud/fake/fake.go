@@ -103,7 +103,8 @@ func (f *fakeConnector) GetVolumeByName(_ context.Context, name string) (*cloud.
 		return nil, errors.New("invalid volume name: empty string")
 	}
 	vol, ok := f.volumesByName[name]
-	if ok {
+	// Like the real client, ignore destroyed volumes.
+	if ok && vol.State != "Destroy" && vol.State != "Expunging" && vol.State != "Expunged" {
 		return &vol, nil
 	}
 
@@ -158,6 +159,29 @@ func (f *fakeConnector) ExpandVolume(_ context.Context, volumeID string, newSize
 	return cloud.ErrNotFound
 }
 
+func (f *fakeConnector) TagVolume(_ context.Context, volumeID string, tags map[string]string) error {
+	vol, ok := f.volumesByID[volumeID]
+	if !ok {
+		return cloud.ErrNotFound
+	}
+	merged := make(map[string]string, len(vol.Tags)+len(tags))
+	for k, v := range vol.Tags {
+		merged[k] = v
+	}
+	for k, v := range tags {
+		merged[k] = v
+	}
+	vol.Tags = merged
+	f.volumesByID[volumeID] = vol
+	f.volumesByName[vol.Name] = vol
+
+	return nil
+}
+
+func (f *fakeConnector) GetMaxCustomDiskSizeGB(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
 func (f *fakeConnector) CreateVolumeFromSnapshot(_ context.Context, zoneID, name, _, _ string, sizeInGB int64) (*cloud.Volume, error) {
 	vol := &cloud.Volume{
 		ID:             "fake-vol-from-snap-" + name,
@@ -189,6 +213,7 @@ func (f *fakeConnector) CreateSnapshot(_ context.Context, volumeID, name string)
 	newSnap := &cloud.Snapshot{
 		ID:        id,
 		Name:      name,
+		Size:      f.volumesByID[volumeID].Size, // virtualsize, as CloudStack reports it
 		DomainID:  "fake-domain",
 		ZoneID:    zoneID,
 		VolumeID:  volumeID,
@@ -213,9 +238,20 @@ func (f *fakeConnector) GetSnapshotByName(_ context.Context, name string) (*clou
 	if name == "" {
 		return nil, errors.New("invalid snapshot name: empty string")
 	}
-	snaps, ok := f.snapshotsByName[name]
-	if ok && len(snaps) > 0 {
-		return snaps[0], nil // Return the first for compatibility
+	// Like the real client: ignore deleted snapshots, and return a failed one
+	// only if there is no other.
+	var failed *cloud.Snapshot
+	for _, snap := range f.snapshotsByName[name] {
+		switch snap.State {
+		case "Destroyed":
+		case "Error":
+			failed = snap
+		default:
+			return snap, nil
+		}
+	}
+	if failed != nil {
+		return failed, nil
 	}
 
 	return nil, cloud.ErrNotFound

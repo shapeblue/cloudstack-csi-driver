@@ -66,3 +66,12 @@ const (
 )
 
 const deviceIDContextKey = "deviceID"
+
+// Volume tags.
+const (
+	// SourceSnapshotTag is the CloudStack resource tag recording the snapshot a
+	// volume was restored from (NoSourceSnapshot for empty volumes). CloudStack
+	// does not report the source snapshot of a volume itself.
+	SourceSnapshotTag = DriverName + "/source-snapshot-id"
+	NoSourceSnapshot  = "none"
+)
