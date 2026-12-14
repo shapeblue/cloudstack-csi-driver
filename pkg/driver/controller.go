@@ -247,6 +247,9 @@ func checkVolumeSuitable(vol *cloud.Volume,
 	return true, ""
 }
 
+// cloudStackStateError is the state of a failed CloudStack volume or snapshot.
+const cloudStackStateError = "Error"
+
 // isSnapshotReady reports whether a CloudStack snapshot can be used to restore a
 // volume. Snapshots still being created or backed up are not ready; the
 // snapshotter then calls CreateSnapshot again until they are. Failed and
@@ -256,7 +259,7 @@ func checkVolumeSuitable(vol *cloud.Volume,
 func isSnapshotReady(state string) bool {
 	switch state {
 	case "Allocated", "Creating", "CreatedOnPrimary", "BackingUp", "Copying",
-		"Error", "Destroying", "Destroyed":
+		cloudStackStateError, "Destroying", "Destroyed":
 		return false
 	default:
 		return true
@@ -489,8 +492,10 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		return nil, status.Errorf(codes.Internal, "Failed to look up snapshot %q: %v", req.GetName(), err)
 	}
 
-	if snapshot.State == "Error" {
-		return nil, status.Errorf(codes.Internal, "Snapshot %s of volume %s is in Error state in CloudStack", snapshot.ID, volume.ID)
+	if snapshot.State == cloudStackStateError {
+		// Not replaced by a new snapshot: the snapshotter may already have
+		// recorded this ID and would keep it.
+		return nil, status.Errorf(codes.Internal, "Snapshot %s of volume %s failed in CloudStack (Error state); delete the VolumeSnapshot and create it again", snapshot.ID, volume.ID)
 	}
 
 	t, err := time.Parse("2006-01-02T15:04:05-0700", snapshot.CreatedAt)

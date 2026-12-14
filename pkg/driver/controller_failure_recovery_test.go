@@ -24,10 +24,40 @@ import (
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/cloudstack/cloudstack-csi-driver/pkg/cloud"
 	"github.com/cloudstack/cloudstack-csi-driver/pkg/cloud/fake"
 )
+
+// A snapshot that failed after an earlier call returned its ID must not be
+// replaced: the snapshotter keeps the first ID it gets, so a new snapshot would
+// be orphaned and the VolumeSnapshot would point at the deleted one.
+func TestCreateSnapshotDoesNotReplaceAFailedSnapshot(t *testing.T) {
+	conn := fake.New()
+	cs := NewControllerServer(conn)
+	req := &csi.CreateSnapshotRequest{Name: "snap-retry", SourceVolumeId: restoreTestSourceVolume}
+
+	first, err := cs.CreateSnapshot(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := conn.GetSnapshotByID(context.Background(), first.GetSnapshot().GetSnapshotId())
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed.State = "Error" // the backup failed after the ID was returned
+
+	_, err = cs.CreateSnapshot(context.Background(), req)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("CreateSnapshot after the snapshot failed: %v, want Internal", err)
+	}
+	got, err := conn.GetSnapshotByName(context.Background(), req.GetName())
+	if err != nil || got.ID != failed.ID {
+		t.Errorf("snapshot named %s is %+v (%v), want the failed %s and no new one", req.GetName(), got, err, failed.ID)
+	}
+}
 
 // unsizedSnapshotConnector reports snapshots without a virtualsize, of a source
 // volume that still exists (and may have grown since the snapshot).
