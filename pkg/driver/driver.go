@@ -92,6 +92,7 @@ func (cs *cloudstackDriver) Run(ctx context.Context) error {
 	opts := []grpc.ServerOption{
 		grpc.UnaryInterceptor(func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 			resp, err := handler(klog.NewContext(ctx, logger), req)
+			err = redactError(err)
 			if err != nil {
 				logger.Error(err, "GRPC method failed", "method", info.FullMethod)
 			}
