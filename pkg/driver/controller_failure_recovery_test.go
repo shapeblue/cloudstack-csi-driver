@@ -21,6 +21,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/cloudstack/cloudstack-csi-driver/pkg/cloud"
 	"github.com/cloudstack/cloudstack-csi-driver/pkg/cloud/fake"
+	"github.com/cloudstack/cloudstack-csi-driver/pkg/util"
 )
 
 // A snapshot that failed after an earlier call returned its ID must not be
@@ -56,6 +58,32 @@ func TestCreateSnapshotDoesNotReplaceAFailedSnapshot(t *testing.T) {
 	got, err := conn.GetSnapshotByName(context.Background(), req.GetName())
 	if err != nil || got.ID != failed.ID {
 		t.Errorf("snapshot named %s is %+v (%v), want the failed %s and no new one", req.GetName(), got, err, failed.ID)
+	}
+}
+
+// failTagConnector cannot tag volumes (for example no createTags permission).
+type failTagConnector struct {
+	*restoreCheckConnector
+}
+
+func (c *failTagConnector) TagVolume(context.Context, string, map[string]string) error {
+	return errors.New("createTags not allowed")
+}
+
+func TestCreateVolumeFromSnapshotSucceedsWhenTaggingFails(t *testing.T) {
+	inner := &restoreCheckConnector{Interface: fake.New()}
+	cs := NewControllerServer(&failTagConnector{inner})
+	req := restoreRequest(t, cs, "pvc-no-tags", 2)
+
+	resp, err := cs.CreateVolume(context.Background(), req)
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	if got, want := resp.GetVolume().GetCapacityBytes(), util.GigaBytesToBytes(2); got != want {
+		t.Errorf("capacity = %d, want %d", got, want)
+	}
+	if inner.restores != 1 {
+		t.Errorf("snapshot restored %d times; want 1", inner.restores)
 	}
 }
 

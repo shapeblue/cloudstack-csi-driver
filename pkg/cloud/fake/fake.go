@@ -158,6 +158,25 @@ func (f *fakeConnector) ExpandVolume(_ context.Context, volumeID string, newSize
 	return cloud.ErrNotFound
 }
 
+func (f *fakeConnector) TagVolume(_ context.Context, volumeID string, tags map[string]string) error {
+	vol, ok := f.volumesByID[volumeID]
+	if !ok {
+		return cloud.ErrNotFound
+	}
+	merged := make(map[string]string, len(vol.Tags)+len(tags))
+	for k, v := range vol.Tags {
+		merged[k] = v
+	}
+	for k, v := range tags {
+		merged[k] = v
+	}
+	vol.Tags = merged
+	f.volumesByID[volumeID] = vol
+	f.volumesByName[vol.Name] = vol
+
+	return nil
+}
+
 func (f *fakeConnector) GetMaxCustomDiskSizeGB(_ context.Context) (int64, error) {
 	return 0, nil
 }

@@ -45,6 +45,8 @@ type Interface interface {
 	AttachVolume(ctx context.Context, volumeID, vmID string) (string, error)
 	DetachVolume(ctx context.Context, volumeID string) error
 	ExpandVolume(ctx context.Context, volumeID string, newSizeInGB int64) error
+	// TagVolume adds resource tags to a volume.
+	TagVolume(ctx context.Context, volumeID string, tags map[string]string) error
 
 	// GetMaxCustomDiskSizeGB returns CloudStack's maximum size for volumes with
 	// a custom disk offering (0 if CloudStack reports no limit).
@@ -76,6 +78,9 @@ type Volume struct {
 
 	// State is the CloudStack volume state, e.g. Allocated, Ready, Destroy.
 	State string
+
+	// Tags are the volume's CloudStack resource tags.
+	Tags map[string]string
 }
 
 // Snapshot represents a CloudStack snapshot.

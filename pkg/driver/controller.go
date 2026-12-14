@@ -173,6 +173,13 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Errorf(codes.Internal, "Cannot create volume %s: %v", name, err.Error())
 	}
 
+	// Record that this volume has no source snapshot, so a retry asking for a
+	// restore under the same name is not answered with it. Best effort: the
+	// volume is usable without the tag.
+	if tagErr := cs.connector.TagVolume(ctx, volID, map[string]string{SourceSnapshotTag: NoSourceSnapshot}); tagErr != nil {
+		logger.Error(tagErr, "Cannot tag new volume", "volumeID", volID)
+	}
+
 	resp := &csi.CreateVolumeResponse{
 		Volume: &csi.Volume{
 			VolumeId:      volID,
@@ -201,6 +208,9 @@ func printVolumeAsJSON(vol *csi.CreateVolumeRequest) {
 // existingVolumeResponse returns an existing volume with the requested name if
 // it suits the request.
 func existingVolumeResponse(req *csi.CreateVolumeRequest, vol *cloud.Volume, diskOfferingID string) (*csi.CreateVolumeResponse, error) {
+	if src := vol.Tags[SourceSnapshotTag]; src != "" && src != NoSourceSnapshot {
+		return nil, status.Errorf(codes.AlreadyExists, "Volume %v already exists but was restored from snapshot %s", req.GetName(), src)
+	}
 	if ok, message := checkVolumeSuitable(vol, diskOfferingID, req.GetCapacityRange(), req.GetAccessibilityRequirements()); !ok {
 		return nil, status.Errorf(codes.AlreadyExists, "Volume %v already exists but does not satisfy request: %s", req.GetName(), message)
 	}
@@ -311,6 +321,13 @@ func (cs *controllerServer) createVolumeFromSnapshot(ctx context.Context, req *c
 		return nil, status.Errorf(codes.Internal, "Cannot create volume from snapshot %s: %v", snapshotID, err.Error())
 	}
 
+	// Record the source snapshot so retries can tell this restore apart from a
+	// same-name volume with other content. Best effort, as for new volumes: a
+	// retry adopts an untagged volume and tags it again.
+	if tagErr := cs.connector.TagVolume(ctx, volFromSnapshot.ID, map[string]string{SourceSnapshotTag: snapshotID}); tagErr != nil {
+		logger.Error(tagErr, "Cannot record source snapshot on restored volume", "volumeID", volFromSnapshot.ID)
+	}
+
 	// CloudStack creates the volume at the snapshot's size and ignores a larger
 	// requested size, so grow it here to satisfy the PVC request.
 	if growErr := cs.growVolumeFromSnapshot(ctx, volFromSnapshot, snapshotID, sizeInGB); growErr != nil {
@@ -327,11 +344,49 @@ func (cs *controllerServer) createVolumeFromSnapshot(ctx context.Context, req *c
 // content source is returned so the provisioner accepts the volume.
 func (cs *controllerServer) adoptRestoredVolume(ctx context.Context, req *csi.CreateVolumeRequest, vol *cloud.Volume, snapshotID string) (*csi.CreateVolumeResponse, error) {
 	logger := klog.FromContext(ctx)
-	logger.Info("Volume from snapshot already exists, reusing it", "volumeID", vol.ID, "snapshotID", snapshotID)
+	logger.Info("Volume from snapshot already exists, reusing it", "volumeID", vol.ID, "snapshotID", snapshotID, "state", vol.State)
+
+	// Only a volume restored from the same snapshot can be reused. Volumes
+	// without the tag were created by an older driver version, or the
+	// controller stopped before tagging: they are adopted and tagged below.
+	src, tagged := vol.Tags[SourceSnapshotTag]
+	if tagged && src != snapshotID {
+		if src == NoSourceSnapshot {
+			return nil, status.Errorf(codes.AlreadyExists, "Volume %v already exists but was not restored from snapshot %s", req.GetName(), snapshotID)
+		}
+
+		return nil, status.Errorf(codes.AlreadyExists, "Volume %v already exists but was restored from snapshot %s, not %s", req.GetName(), src, snapshotID)
+	}
+
+	// After a controller restart or a CloudStack job timeout the restore may
+	// still be running: don't report it as done or resize it, ask for a retry.
+	if err := checkRestoredVolumeState(req.GetName(), vol); err != nil {
+		return nil, err
+	}
 
 	sizeInGB, err := determineSize(req)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	// Check what growing can't fix (zone, upper size limit) before resizing,
+	// so an incompatible volume is neither resized nor deleted.
+	if !zoneAllowed(req.GetAccessibilityRequirements(), vol.ZoneID) {
+		// As on the first attempt: lets the provisioner pick a node in the
+		// volume's zone, where the next attempt adopts the volume.
+		return nil, status.Errorf(codes.ResourceExhausted, "Volume %v already exists in zone %s, which the requested topology does not allow", req.GetName(), vol.ZoneID)
+	}
+	limitOnly := &csi.CapacityRange{LimitBytes: req.GetCapacityRange().GetLimitBytes()}
+	if ok, message := checkVolumeSuitable(vol, vol.DiskOfferingID, limitOnly, nil); !ok {
+		return nil, status.Errorf(codes.AlreadyExists, "Volume %v already exists but does not satisfy request: %s", req.GetName(), message)
+	}
+
+	// Growing beyond CloudStack's maximum would fail anyway: report OutOfRange
+	// and leave the existing volume alone.
+	if util.GigaBytesToBytes(sizeInGB) > vol.Size {
+		if maxErr := cs.checkMaxCustomDiskSize(ctx, sizeInGB); maxErr != nil {
+			return nil, maxErr
+		}
 	}
 
 	// An earlier attempt may have stopped before the volume was resized.
@@ -339,11 +394,32 @@ func (cs *controllerServer) adoptRestoredVolume(ctx context.Context, req *csi.Cr
 		return nil, growErr
 	}
 
-	if ok, message := checkVolumeSuitable(vol, vol.DiskOfferingID, req.GetCapacityRange(), req.GetAccessibilityRequirements()); !ok {
+	if ok, message := checkVolumeSuitable(vol, vol.DiskOfferingID, req.GetCapacityRange(), nil); !ok {
 		return nil, status.Errorf(codes.AlreadyExists, "Volume %v already exists but does not satisfy request: %s", req.GetName(), message)
 	}
 
+	if !tagged {
+		if tagErr := cs.connector.TagVolume(ctx, vol.ID, map[string]string{SourceSnapshotTag: snapshotID}); tagErr != nil {
+			logger.Error(tagErr, "Cannot record source snapshot on adopted volume", "volumeID", vol.ID)
+		}
+	}
+
 	return restoredVolumeResponse(req, vol), nil
+}
+
+// checkRestoredVolumeState accepts a restored volume only once CloudStack has
+// finished creating it. A restore still in progress gets Aborted, which the
+// provisioner retries; a failed or destroyed volume gets AlreadyExists because
+// it can never satisfy the request.
+func checkRestoredVolumeState(name string, vol *cloud.Volume) error {
+	switch vol.State {
+	case "Ready", "":
+		return nil
+	case "Destroy", "Expunging", "Expunged", cloudStackStateError, "UploadError", "NotUploaded":
+		return status.Errorf(codes.AlreadyExists, "Volume %v (%s) already exists in state %s and cannot be used", name, vol.ID, vol.State)
+	default:
+		return status.Errorf(codes.Aborted, "Volume %v (%s) is still being restored by CloudStack (state %s); retry later", name, vol.ID, vol.State)
+	}
 }
 
 // checkMaxCustomDiskSize returns OutOfRange if sizeInGB is above CloudStack's
@@ -402,6 +478,21 @@ func (cs *controllerServer) growVolumeFromSnapshot(ctx context.Context, vol *clo
 	vol.Size = requiredBytes
 
 	return nil
+}
+
+// zoneAllowed reports whether a volume in zoneID satisfies the topology
+// request: no requisite topology, or one of the requisite zones.
+func zoneAllowed(req *csi.TopologyRequirement, zoneID string) bool {
+	if len(req.GetRequisite()) == 0 {
+		return true
+	}
+	for _, topo := range req.GetRequisite() {
+		if t, err := NewTopology(topo); err == nil && t.ZoneID == zoneID {
+			return true
+		}
+	}
+
+	return false
 }
 
 func determineSize(req *csi.CreateVolumeRequest) (int64, error) {

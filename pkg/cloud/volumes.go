@@ -42,7 +42,20 @@ func mapVolume(vol *cloudstack.Volume) *Volume {
 		VirtualMachineID: vol.Virtualmachineid,
 		DeviceID:         strconv.FormatInt(vol.Deviceid, 10),
 		State:            vol.State,
+		Tags:             mapTags(vol.Tags),
 	}
+}
+
+func mapTags(tags []cloudstack.Tags) map[string]string {
+	if len(tags) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(tags))
+	for _, t := range tags {
+		m[t.Key] = t.Value
+	}
+
+	return m
 }
 
 func (c *client) GetVolumeByID(ctx context.Context, volumeID string) (*Volume, error) {
@@ -215,5 +228,21 @@ func (c *client) CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, pro
 		ZoneID:           vol.Zoneid,
 		VirtualMachineID: vol.Virtualmachineid,
 		DeviceID:         strconv.FormatInt(vol.Deviceid, 10),
+		State:            vol.State,
+		Tags:             mapTags(vol.Tags),
 	}, nil
+}
+
+func (c *client) TagVolume(ctx context.Context, volumeID string, tags map[string]string) error {
+	logger := klog.FromContext(ctx)
+	logger.V(2).Info("CloudStack API call", "command", "CreateTags", "params", map[string]string{
+		"resourceids":  volumeID,
+		"resourcetype": "Volume",
+	}, "tags", tags)
+	p := c.Resourcetags.NewCreateTagsParams([]string{volumeID}, "Volume", tags)
+	if _, err := c.Resourcetags.CreateTags(p); err != nil {
+		return fmt.Errorf("failed to tag volume '%s': %w", volumeID, err)
+	}
+
+	return nil
 }
