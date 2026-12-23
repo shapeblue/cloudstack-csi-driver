@@ -21,9 +21,9 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/apache/cloudstack-go/v2/cloudstack"
 	"k8s.io/klog/v2"
@@ -42,7 +42,21 @@ func mapVolume(vol *cloudstack.Volume) *Volume {
 		ZoneID:           vol.Zoneid,
 		VirtualMachineID: vol.Virtualmachineid,
 		DeviceID:         strconv.FormatInt(vol.Deviceid, 10),
+		State:            vol.State,
+		Tags:             mapTags(vol.Tags),
 	}
+}
+
+func mapTags(tags []cloudstack.Tags) map[string]string {
+	if len(tags) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(tags))
+	for _, t := range tags {
+		m[t.Key] = t.Value
+	}
+
+	return m
 }
 
 func (c *client) GetVolumeByID(ctx context.Context, volumeID string) (*Volume, error) {
@@ -63,22 +77,55 @@ func (c *client) GetVolumeByID(ctx context.Context, volumeID string) (*Volume, e
 	return mapVolume(volume), nil
 }
 
+// GetVolumeByName returns the usable volume with this name. CloudStack keeps a
+// volume whose creation failed (for example a restore from a snapshot) in
+// Destroy state under the same name until it is expunged, and every failed
+// retry adds another one, so destroyed volumes are ignored.
 func (c *client) GetVolumeByName(ctx context.Context, name string) (*Volume, error) {
 	logger := klog.FromContext(ctx)
-	logger.V(2).Info("CloudStack API call", "command", "GetVolumeByName", "params", map[string]string{
+	logger.V(2).Info("CloudStack API call", "command", "ListVolumes", "params", map[string]string{
 		"name": name,
 	})
-
-	volume, count, err := c.Volume.GetVolumeByName(name)
+	if name == "" {
+		return nil, errors.New("invalid volume name: empty string")
+	}
+	p := c.Volume.NewListVolumesParams()
+	p.SetName(name)
+	if c.projectID != "" {
+		p.SetProjectid(c.projectID)
+	}
+	l, err := c.Volume.ListVolumes(p)
 	if err != nil {
-		if count == 0 {
-			return nil, ErrNotFound
-		}
-
 		return nil, err
 	}
 
-	return mapVolume(volume), nil
+	var found *cloudstack.Volume
+	for _, vol := range l.Volumes {
+		// The name filter of listVolumes is not guaranteed to be exact.
+		if vol.Name != name || isDestroyedVolumeState(vol.State) {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("more than one volume named %q: %s and %s", name, found.Id, vol.Id)
+		}
+		found = vol
+	}
+	if found == nil {
+		return nil, ErrNotFound
+	}
+
+	return mapVolume(found), nil
+}
+
+// isDestroyedVolumeState reports whether a volume in this state is deleted or
+// being deleted.
+func isDestroyedVolumeState(state string) bool {
+	switch state {
+	case "Destroy", "Expunging", "Expunged":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *client) CreateVolume(ctx context.Context, diskOfferingID, zoneID, name string, sizeInGB int64) (string, error) {
@@ -113,11 +160,11 @@ func (c *client) DeleteVolume(ctx context.Context, id string) error {
 		"id": id,
 	})
 	_, err := c.Volume.DeleteVolume(p)
-	if err != nil && strings.Contains(err.Error(), "4350") {
-		// CloudStack error InvalidParameterValueException
-		return ErrNotFound
-	}
 
+	// Errors are returned as they are. CloudStack uses the same error code for
+	// "no such volume" and for refusals such as "volume is attached", so the
+	// caller checks whether the volume still exists before treating a failed
+	// delete as done.
 	return err
 }
 
@@ -215,5 +262,21 @@ func (c *client) CreateVolumeFromSnapshot(ctx context.Context, zoneID, name, pro
 		ZoneID:           vol.Zoneid,
 		VirtualMachineID: vol.Virtualmachineid,
 		DeviceID:         strconv.FormatInt(vol.Deviceid, 10),
+		State:            vol.State,
+		Tags:             mapTags(vol.Tags),
 	}, nil
+}
+
+func (c *client) TagVolume(ctx context.Context, volumeID string, tags map[string]string) error {
+	logger := klog.FromContext(ctx)
+	logger.V(2).Info("CloudStack API call", "command", "CreateTags", "params", map[string]string{
+		"resourceids":  volumeID,
+		"resourcetype": "Volume",
+	}, "tags", tags)
+	p := c.Resourcetags.NewCreateTagsParams([]string{volumeID}, "Volume", tags)
+	if _, err := c.Resourcetags.CreateTags(p); err != nil {
+		return fmt.Errorf("failed to tag volume '%s': %w", volumeID, err)
+	}
+
+	return nil
 }
