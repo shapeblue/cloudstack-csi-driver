@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -36,10 +35,6 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
 	kexec "k8s.io/utils/exec"
-)
-
-const (
-	diskIDPath = "/dev/disk/by-id"
 )
 
 // Interface defines the set of methods to allow for
@@ -122,9 +117,12 @@ func (m *mounter) GetDevicePath(ctx context.Context, volumeID string) (string, e
 		return false, nil
 	})
 
-	if wait.Interrupted(err) {
+	switch {
+	case wait.Interrupted(err):
 		return "", fmt.Errorf("failed to find device for the volumeID: %q within the alloted time", volumeID)
-	} else if devicePath == "" {
+	case err != nil:
+		return "", fmt.Errorf("failed to find device for the volumeID: %q: %w", volumeID, err)
+	case devicePath == "":
 		return "", fmt.Errorf("device path was empty for volumeID: %q", volumeID)
 	}
 
@@ -132,42 +130,54 @@ func (m *mounter) GetDevicePath(ctx context.Context, volumeID string) (string, e
 }
 
 func (m *mounter) getDevicePathBySerialID(ctx context.Context, volumeID string) (string, error) {
+	return lookupDevice(ctx, diskIDPath, dmiIDPath, volumeID, m.scanForDevice)
+}
+
+// lookupDevice finds the disk of a volume: by its serial if there is one; on
+// KVM never another disk; otherwise (XenServer, VMware) with scan.
+func lookupDevice(ctx context.Context, byIDDir, dmiDir, volumeID string, scan func(context.Context, string) string) (string, error) {
 	logger := klog.FromContext(ctx)
 
-	// First try XenServer device paths
+	// The disk with the volume's serial is the volume (KVM sets it on every disk).
+	source, err := serialDevice(byIDDir, volumeID)
+	if err != nil || source != "" {
+		return source, err
+	}
+
+	// On KVM every disk has a serial: never take another disk, wait for udev
+	// to create the link of this one.
+	kvm, err := isKVM(dmiDir, byIDDir)
+	if err != nil {
+		return "", err
+	}
+	if kvm {
+		logger.V(4).Info("Disk with the volume's serial not found yet", "volumeID", volumeID, "serial", diskUUIDToSerial(volumeID))
+
+		return "", nil
+	}
+
+	return scan(ctx, volumeID), nil
+}
+
+// scanForDevice is the device scan for hypervisors without disk serials
+// (XenServer, VMware): CloudStack exposes nothing the guest can match with
+// the volume, so the existing scan is kept.
+func (m *mounter) scanForDevice(ctx context.Context, volumeID string) string {
+	logger := klog.FromContext(ctx)
 	xenDevicePath, err := m.getDevicePathForXenServer(ctx, volumeID)
 	if err != nil {
 		logger.V(4).Info("Failed to get XenServer device path", "volumeID", volumeID, "error", err)
 	}
 	if xenDevicePath != "" {
-		return xenDevicePath, nil
+		return xenDevicePath
 	}
 
-	// Try VMware device paths
 	vmwareDevicePath, err := m.getDevicePathForVMware(ctx, volumeID)
 	if err != nil {
 		logger.V(4).Info("Failed to get VMware device path", "volumeID", volumeID, "error", err)
 	}
-	if vmwareDevicePath != "" {
-		return vmwareDevicePath, nil
-	}
-	// Fall back to standard device paths (for KVM)
-	sourcePathPrefixes := []string{"virtio-", "scsi-", "scsi-0QEMU_QEMU_HARDDISK_"}
-	serial := diskUUIDToSerial(volumeID)
-	for _, prefix := range sourcePathPrefixes {
-		source := filepath.Join(diskIDPath, prefix+serial)
-		_, err := os.Stat(source)
-		if err == nil {
-			return source, nil
-		}
-		if !os.IsNotExist(err) {
-			logger.Error(err, "Failed to stat device path", "path", source)
 
-			return "", err
-		}
-	}
-
-	return "", nil
+	return vmwareDevicePath
 }
 
 func (m *mounter) getDevicePathForXenServer(ctx context.Context, volumeID string) (string, error) {
