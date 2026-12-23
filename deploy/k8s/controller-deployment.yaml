@@ -102,7 +102,7 @@ spec:
             allowPrivilegeEscalation: false
 
         - name: external-provisioner
-          image: registry.k8s.io/sig-storage/csi-provisioner:v5.0.1
+          image: registry.k8s.io/sig-storage/csi-provisioner:v6.4.1
           imagePullPolicy: IfNotPresent
           args:
             - "--v=4"
@@ -130,7 +130,7 @@ spec:
             allowPrivilegeEscalation: false
 
         - name: external-attacher
-          image: registry.k8s.io/sig-storage/csi-attacher:v4.6.1
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.13.1
           imagePullPolicy: IfNotPresent
           args:
             - "--v=4"
@@ -155,7 +155,7 @@ spec:
             allowPrivilegeEscalation: false
 
         - name: external-resizer
-          image: registry.k8s.io/sig-storage/csi-resizer:v1.11.1
+          image: registry.k8s.io/sig-storage/csi-resizer:v2.3.1
           args:
             - "--v=5"
             - "--csi-address=$(ADDRESS)"
@@ -179,9 +179,10 @@ spec:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
         - name: csi-snapshotter
-          image: registry.k8s.io/sig-storage/csi-snapshotter:v6.3.0
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.7.1
           args:
             - "--v=5"
+            - "--timeout=300s"
             - "--csi-address=$(CSI_ADDRESS)"
             - "--leader-election"
             - "--leader-election-lease-duration=30s"
@@ -200,8 +201,13 @@ spec:
             requests:
               cpu: 10m
               memory: 20Mi
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
         - name: snapshot-controller
-          image: registry.k8s.io/sig-storage/snapshot-controller:v6.3.0
+          image: registry.k8s.io/sig-storage/snapshot-controller:v8.7.1
           args:
             - "--v=5"
             - "--leader-election"
@@ -215,9 +221,14 @@ spec:
             requests:
               cpu: 10m
               memory: 20Mi
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
         - name: liveness-probe
           imagePullPolicy: IfNotPresent
-          image: registry.k8s.io/sig-storage/livenessprobe:v2.12.0
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.20.1
           args:
             - "--v=4"
             - "--csi-address=$(ADDRESS)"
